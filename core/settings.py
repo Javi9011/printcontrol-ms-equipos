@@ -186,21 +186,26 @@ REST_FRAMEWORK = {
     'DEFAULT_SCHEMA_CLASS': 'drf_spectacular.openapi.AutoSchema',
 }
 
+
 # ─────────────────────────────────────────────
-# CORS (FRONTEND REACT READY)
+# CORS (FRONTEND REACT)
 # ─────────────────────────────────────────────
 
-CORS_ALLOWED_ORIGINS = os.getenv(
-    'CORS_ALLOWED_ORIGINS',
-    'http://localhost:5173,http://localhost:3000'
-).split(',')
+CORS_ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv(
+        'CORS_ALLOWED_ORIGINS',
+        'http://localhost:5173,http://localhost:3000,https://printcontrol-ms-frontend.onrender.com'
+    ).split(',')
+    if origin.strip()
+]
 
-# opcional (útil en desarrollo y APIs internas)
 CORS_ALLOW_ALL_ORIGINS = False
 
 CSRF_TRUSTED_ORIGINS = [
     "https://*.onrender.com",
 ]
+
 
 # ─────────────────────────────────────────────
 # OPENAPI / SWAGGER
