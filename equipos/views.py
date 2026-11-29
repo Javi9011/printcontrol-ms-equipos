@@ -123,6 +123,11 @@ class EquipoViewSet(viewsets.ModelViewSet):
 
         # Crear arrendamiento en ms-clientes.
         base_url = settings.MS_CLIENTES_URL.rstrip('/')
+        headers = {}
+        auth_header = request.headers.get('Authorization')
+
+        if auth_header:
+            headers['Authorization'] = auth_header
 
         arrendamiento_data = {
             'contrato': contrato_id,
