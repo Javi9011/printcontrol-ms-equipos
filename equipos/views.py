@@ -50,10 +50,17 @@ class EquipoViewSet(viewsets.ModelViewSet):
     def validar_cliente_contrato(self, cliente_id, contrato_id):
         """Verifica que el cliente exista y que el contrato le pertenezca y esté activo y vigente."""
         base_url = settings.MS_CLIENTES_URL.rstrip('/')
+        headers = {}
+
+        auth_header = self.request.headers.get('Authorization')
+
+        if auth_header:
+            headers['Authorization'] = auth_header
 
         try:
             cliente_response = requests.get(
                 f'{base_url}/api/v1/clientes/{cliente_id}/',
+                headers=headers,
                 timeout=10
             )
 
@@ -64,6 +71,7 @@ class EquipoViewSet(viewsets.ModelViewSet):
 
             contrato_response = requests.get(
                 f'{base_url}/api/v1/contratos/{contrato_id}/',
+                headers=headers,
                 timeout=10
             )
 
@@ -130,6 +138,7 @@ class EquipoViewSet(viewsets.ModelViewSet):
             response = requests.post(
                 f'{base_url}/api/v1/arrendamientos/',
                 json=arrendamiento_data,
+                headers=headers,
                 timeout=15
             )
 
