@@ -8,7 +8,7 @@ from rest_framework.response import Response
 from rest_framework.permissions import AllowAny
 from django_filters.rest_framework import DjangoFilterBackend
 from drf_spectacular.utils import extend_schema, extend_schema_view
-
+from .permissions import IsAdministrador
 from .models import Equipo, Toner, LecturaContador, CambioToner, EstadoEquipo
 from .serializers import (
     EquipoListSerializer,
@@ -41,11 +41,80 @@ class EquipoViewSet(viewsets.ModelViewSet):
     ordering = ['nombre']
     # En dev sin auth; en prod cambiar a IsAuthenticated
     permission_classes = [AllowAny]
+    def get_permissions(self):
+        if self.action == 'destroy':
+            return [IsAdministrador()]
+
+        return [permission() for permission in self.permission_classes]
 
     def get_serializer_class(self):
         if self.action in ('create', 'update', 'partial_update'):
             return EquipoWriteSerializer
         return EquipoListSerializer
+
+    
+    def get_permissions(self):
+        if self.action == 'destroy':
+            return [IsAdministrador()]
+
+        return [permission() for permission in self.permission_classes]
+
+
+    def destroy(self, request, *args, **kwargs):
+        """
+        Elimina primero el arrendamiento en ms-clientes
+        y después el equipo local.
+        """
+        equipo = self.get_object()
+
+        base_url = (
+            getattr(settings, 'MS_CLIENTES_URL', '') or ''
+        ).rstrip('/')
+
+        if not base_url:
+            return Response(
+                {
+                    'detail': (
+                        'No está configurada la URL del '
+                        'microservicio Clientes.'
+                    )
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE
+            )
+
+        headers = {}
+        auth_header = request.headers.get('Authorization')
+
+        if auth_header:
+            headers['Authorization'] = auth_header
+
+        try:
+            response = requests.delete(
+                f'{base_url}/api/v1/arrendamientos/por-equipo/{equipo.id}/',
+                headers=headers,
+                timeout=15
+            )
+
+            response.raise_for_status()
+
+        except requests.RequestException:
+            return Response(
+                {
+                    'detail': (
+                        'No se pudo eliminar el arrendamiento '
+                        'en el microservicio Clientes. '
+                        'El equipo no fue eliminado.'
+                    )
+                },
+                status=status.HTTP_502_BAD_GATEWAY
+            )
+
+        self.perform_destroy(equipo)
+
+        return Response(
+            status=status.HTTP_204_NO_CONTENT
+        )
+
 
     def validar_cliente_contrato(self, cliente_id, contrato_id):
         """Verifica que el cliente exista y que el contrato le pertenezca y esté activo y vigente."""
@@ -171,6 +240,55 @@ class EquipoViewSet(viewsets.ModelViewSet):
             status=status.HTTP_201_CREATED,
             headers=headers
         )
+    
+    def destroy(self, request, *args, **kwargs):
+        """
+        Elimina primero el arrendamiento en ms-clientes
+        y después el equipo en ms-equipos.
+        """
+        equipo = self.get_object()
+
+        base_url = settings.MS_CLIENTES_URL.rstrip('/')
+
+        if not base_url:
+            return Response(
+                {'detail': 'No está configurada la URL del microservicio Clientes.'},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE
+            )
+
+        headers = {}
+        auth_header = request.headers.get('Authorization')
+
+        if auth_header:
+            headers['Authorization'] = auth_header
+
+        try:
+            response = requests.delete(
+                f'{base_url}/api/v1/arrendamientos/por-equipo/{equipo.id}/',
+                headers=headers,
+                timeout=15
+            )
+
+            # Si no existe arrendamiento, permitimos limpiar el equipo.
+            if response.status_code != 404:
+                response.raise_for_status()
+
+        except requests.RequestException:
+            return Response(
+                {
+                    'detail': (
+                        'No se pudo eliminar el arrendamiento en el '
+                        'microservicio Clientes. El equipo no fue eliminado.'
+                    )
+                },
+                status=status.HTTP_502_BAD_GATEWAY
+            )
+
+        # Eliminar equipo y sus registros relacionados (CASCADE).
+        self.perform_destroy(equipo)
+
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
     @extend_schema(
         summary='Resumen / dashboard',
         responses={200: ResumenEquipoSerializer},
