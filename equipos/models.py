@@ -11,6 +11,7 @@ class EstadoEquipo(models.TextChoices):
     ACTIVO = 'ACTIVO', 'Activo'
     INACTIVO = 'INACTIVO', 'Inactivo'
     MANTENIMIENTO = 'MANTENIMIENTO', 'En mantenimiento'
+    BACKUP = 'BACKUP', 'Equipo de respaldo'
 
 
 class Equipo(models.Model):

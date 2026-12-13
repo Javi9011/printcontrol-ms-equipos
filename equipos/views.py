@@ -52,73 +52,107 @@ class EquipoViewSet(viewsets.ModelViewSet):
             return EquipoWriteSerializer
         return EquipoListSerializer
 
+    def obtener_headers(self):
+        headers = {}
+        auth_header = self.request.headers.get('Authorization')
+
+        if auth_header:
+            headers['Authorization'] = auth_header
+
+        return headers
+
+
     
-    def get_permissions(self):
-        if self.action == 'destroy':
-            return [IsAdministrador()]
-
-        return [permission() for permission in self.permission_classes]
-
-
-    def destroy(self, request, *args, **kwargs):
-        """
-        Elimina primero el arrendamiento en ms-clientes
-        y después el equipo local.
-        """
-        equipo = self.get_object()
-
+    def crear_arrendamiento(self, equipo, contrato_id):
         base_url = (
             getattr(settings, 'MS_CLIENTES_URL', '') or ''
         ).rstrip('/')
 
         if not base_url:
-            return Response(
-                {
-                    'detail': (
-                        'No está configurada la URL del '
-                        'microservicio Clientes.'
-                    )
-                },
-                status=status.HTTP_503_SERVICE_UNAVAILABLE
+            return False
+
+        data = {
+            'contrato': contrato_id,
+            'equipo_id': equipo.id,
+            'equipo_nombre': equipo.nombre,
+            'equipo_serial': equipo.numero_serie,
+            'estado': 'ACTIVO',
+            'cuota_mensual_ciclos': equipo.cuota_mensual,
+            'ubicacion': equipo.ubicacion or '',
+        }
+
+        try:
+            response = requests.post(
+                f'{base_url}/api/v1/arrendamientos/',
+                json=data,
+                headers=self.obtener_headers(),
+                timeout=15
             )
+            response.raise_for_status()
+            return True
 
-        headers = {}
-        auth_header = request.headers.get('Authorization')
+        except requests.RequestException:
+            return False
 
-        if auth_header:
-            headers['Authorization'] = auth_header
+
+    
+    def eliminar_arrendamiento(self, equipo):
+        base_url = (
+            getattr(settings, 'MS_CLIENTES_URL', '') or ''
+        ).rstrip('/')
+
+        if not base_url:
+            return False
 
         try:
             response = requests.delete(
                 f'{base_url}/api/v1/arrendamientos/por-equipo/{equipo.id}/',
-                headers=headers,
+                headers=self.obtener_headers(),
                 timeout=15
             )
 
+            # El arrendamiento ya no existe: operación idempotente.
+            if response.status_code == 404:
+                return True
+
             response.raise_for_status()
+            return True
 
         except requests.RequestException:
-            return Response(
-                {
-                    'detail': (
-                        'No se pudo eliminar el arrendamiento '
-                        'en el microservicio Clientes. '
-                        'El equipo no fue eliminado.'
-                    )
-                },
-                status=status.HTTP_502_BAD_GATEWAY
-            )
+            return False
+
+
+    def destroy(self, request, *args, **kwargs):
+        """
+        Elimina el arrendamiento si existe y después elimina
+        el equipo local. Los equipos BACKUP no tienen arrendamiento.
+        """
+        equipo = self.get_object()
+
+        # Los equipos BACKUP solo se eliminan localmente.
+        if equipo.estado != EstadoEquipo.BACKUP:
+            if not self.eliminar_arrendamiento(equipo):
+                return Response(
+                    {
+                        'detail': (
+                            'No se pudo eliminar el arrendamiento '
+                            'en ms-clientes. El equipo no fue eliminado.'
+                        )
+                    },
+                    status=status.HTTP_502_BAD_GATEWAY
+                )
 
         self.perform_destroy(equipo)
 
-        return Response(
-            status=status.HTTP_204_NO_CONTENT
-        )
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
     def validar_cliente_contrato(self, cliente_id, contrato_id):
         """Verifica que el cliente exista y que el contrato le pertenezca y esté activo y vigente."""
-        base_url = settings.MS_CLIENTES_URL.rstrip('/')
+        base_url = (getattr(settings, 'MS_CLIENTES_URL', '') or '').rstrip('/')
+
+        if not base_url:
+            return False, 'No está configurada la URL del microservicio Clientes.'
         headers = {}
 
         auth_header = self.request.headers.get('Authorization')
@@ -161,14 +195,35 @@ class EquipoViewSet(viewsets.ModelViewSet):
 
         except requests.RequestException:
             return False, 'No fue posible verificar el cliente y contrato. Intenta nuevamente.'
+    
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
         cliente_id = serializer.validated_data.get('cliente_id')
         contrato_id = serializer.validated_data.get('contrato_id')
+        estado = serializer.validated_data.get(
+            'estado',
+            EstadoEquipo.ACTIVO
+        )
 
-        # El equipo debe tener cliente y contrato.
+        # BACKUP: se crea sin cliente, contrato ni arrendamiento.
+        if estado == EstadoEquipo.BACKUP:
+            equipo = serializer.save(
+                cliente_id=None,
+                contrato_id=None
+            )
+
+            data = EquipoListSerializer(equipo).data
+            headers = self.get_success_headers(data)
+
+            return Response(
+                data,
+                status=status.HTTP_201_CREATED,
+                headers=headers
+            )
+
+        # Equipos operativos: requieren cliente y contrato.
         if not cliente_id or not contrato_id:
             return Response(
                 {'detail': 'Debes seleccionar un cliente y un contrato.'},
@@ -191,7 +246,17 @@ class EquipoViewSet(viewsets.ModelViewSet):
         equipo = serializer.save()
 
         # Crear arrendamiento en ms-clientes.
-        base_url = settings.MS_CLIENTES_URL.rstrip('/')
+        base_url = (
+            getattr(settings, 'MS_CLIENTES_URL', '') or ''
+        ).rstrip('/')
+
+        if not base_url:
+            equipo.delete()
+            return Response(
+                {'detail': 'No está configurada la URL del microservicio Clientes.'},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE
+            )
+
         headers = {}
         auth_header = request.headers.get('Authorization')
 
@@ -215,11 +280,9 @@ class EquipoViewSet(viewsets.ModelViewSet):
                 headers=headers,
                 timeout=15
             )
-
             response.raise_for_status()
 
         except requests.RequestException:
-            # Si falla la sincronización, eliminar el equipo recién creado.
             equipo.delete()
 
             return Response(
@@ -240,85 +303,207 @@ class EquipoViewSet(viewsets.ModelViewSet):
             status=status.HTTP_201_CREATED,
             headers=headers
         )
+
+
     
-    def destroy(self, request, *args, **kwargs):
-        """
-        Elimina primero el arrendamiento en ms-clientes
-        y después el equipo en ms-equipos.
-        """
+    def update(self, request, *args, **kwargs):
         equipo = self.get_object()
 
-        base_url = settings.MS_CLIENTES_URL.rstrip('/')
+        estado_anterior = equipo.estado
+        cliente_anterior = equipo.cliente_id
+        contrato_anterior = equipo.contrato_id
 
-        if not base_url:
-            return Response(
-                {'detail': 'No está configurada la URL del microservicio Clientes.'},
-                status=status.HTTP_503_SERVICE_UNAVAILABLE
+        serializer = self.get_serializer(
+            equipo,
+            data=request.data,
+            partial=kwargs.pop('partial', False)
+        )
+        serializer.is_valid(raise_exception=True)
+
+        datos = serializer.validated_data
+
+        nuevo_estado = datos.get('estado', equipo.estado)
+        nuevo_cliente = datos.get('cliente_id', equipo.cliente_id)
+        nuevo_contrato = datos.get('contrato_id', equipo.contrato_id)
+
+        # ACTIVO -> BACKUP
+        if (
+            estado_anterior != EstadoEquipo.BACKUP
+            and nuevo_estado == EstadoEquipo.BACKUP
+        ):
+            if not self.eliminar_arrendamiento(equipo):
+                return Response(
+                    {'detail': 'No se pudo eliminar el arrendamiento anterior.'},
+                    status=status.HTTP_502_BAD_GATEWAY
+                )
+
+            try:
+                equipo = serializer.save(
+                    cliente_id=None,
+                    contrato_id=None
+                )
+            except Exception:
+                self.crear_arrendamiento(equipo, contrato_anterior)
+                raise
+
+        # BACKUP -> ACTIVO
+        elif (
+            estado_anterior == EstadoEquipo.BACKUP
+            and nuevo_estado == EstadoEquipo.ACTIVO
+        ):
+            valido, resultado = self.validar_cliente_contrato(
+                nuevo_cliente,
+                nuevo_contrato
             )
 
-        headers = {}
-        auth_header = request.headers.get('Authorization')
+            if not valido:
+                return Response(
+                    {'detail': resultado},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
 
-        if auth_header:
-            headers['Authorization'] = auth_header
+            base_url = (
+                getattr(settings, 'MS_CLIENTES_URL', '') or ''
+            ).rstrip('/')
 
-        try:
-            response = requests.delete(
-                f'{base_url}/api/v1/arrendamientos/por-equipo/{equipo.id}/',
-                headers=headers,
-                timeout=15
-            )
+            if not base_url:
+                return Response(
+                    {'detail': 'No está configurada la URL del microservicio Clientes.'},
+                    status=status.HTTP_503_SERVICE_UNAVAILABLE
+                )
 
-            # Si no existe arrendamiento, permitimos limpiar el equipo.
-            if response.status_code != 404:
+            data_arrendamiento = {
+                'contrato': nuevo_contrato,
+                'equipo_id': equipo.id,
+                'equipo_nombre': datos.get('nombre', equipo.nombre),
+                'equipo_serial': datos.get('numero_serie', equipo.numero_serie),
+                'estado': 'ACTIVO',
+                'cuota_mensual_ciclos': datos.get(
+                    'cuota_mensual', equipo.cuota_mensual
+                ),
+                'ubicacion': datos.get('ubicacion', equipo.ubicacion) or '',
+            }
+
+            try:
+                response = requests.post(
+                    f'{base_url}/api/v1/arrendamientos/',
+                    json=data_arrendamiento,
+                    headers=self.obtener_headers(),
+                    timeout=15
+                )
                 response.raise_for_status()
+            except requests.RequestException:
+                return Response(
+                    {'detail': 'No se pudo crear el arrendamiento. El equipo continúa en BACKUP.'},
+                    status=status.HTTP_502_BAD_GATEWAY
+                )
 
-        except requests.RequestException:
-            return Response(
-                {
-                    'detail': (
-                        'No se pudo eliminar el arrendamiento en el '
-                        'microservicio Clientes. El equipo no fue eliminado.'
-                    )
-                },
-                status=status.HTTP_502_BAD_GATEWAY
+            try:
+                equipo = serializer.save()
+            except Exception:
+                self.eliminar_arrendamiento(equipo)
+                raise
+
+        # ACTIVO -> ACTIVO: cambio de cliente o contrato
+        elif (
+            estado_anterior == EstadoEquipo.ACTIVO
+            and nuevo_estado == EstadoEquipo.ACTIVO
+            and (
+                cliente_anterior != nuevo_cliente
+                or contrato_anterior != nuevo_contrato
+            )
+        ):
+            valido, resultado = self.validar_cliente_contrato(
+                nuevo_cliente,
+                nuevo_contrato
             )
 
-        # Eliminar equipo y sus registros relacionados (CASCADE).
-        self.perform_destroy(equipo)
+            if not valido:
+                return Response(
+                    {'detail': resultado},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
 
-        return Response(status=status.HTTP_204_NO_CONTENT)
+            if not self.eliminar_arrendamiento(equipo):
+                return Response(
+                    {'detail': 'No se pudo eliminar el arrendamiento anterior.'},
+                    status=status.HTTP_502_BAD_GATEWAY
+                )
+
+            try:
+                equipo = serializer.save()
+            except Exception:
+                self.crear_arrendamiento(equipo, contrato_anterior)
+                raise
+
+            if not self.crear_arrendamiento(equipo, nuevo_contrato):
+                # Restaurar los datos anteriores en la base local.
+                equipo.estado = estado_anterior
+                equipo.cliente_id = cliente_anterior
+                equipo.contrato_id = contrato_anterior
+                equipo.save()
+
+                self.crear_arrendamiento(equipo, contrato_anterior)
+
+                return Response(
+                    {'detail': 'No se pudo crear el nuevo arrendamiento. Se intentó restaurar la asignación anterior.'},
+                    status=status.HTTP_502_BAD_GATEWAY
+                )
+
+        else:
+            equipo = serializer.save()
+
+        return Response(EquipoListSerializer(equipo).data)
+
 
     @extend_schema(
-        summary='Resumen / dashboard',
-        responses={200: ResumenEquipoSerializer},
-    )
+            summary='Resumen / dashboard',
+            responses={200: ResumenEquipoSerializer},
+        )
     @action(detail=False, methods=['get'], url_path='resumen')
+
     def resumen(self, request):
         """Métricas agregadas para el dashboard del frontend."""
-        equipos = Equipo.objects.prefetch_related('toners', 'lecturas').all()
+
+        equipos = Equipo.objects.prefetch_related(
+            'toners', 'lecturas'
+        ).all()
 
         alertas_toner = 0
         alertas_criticas = 0
         equipos_cuota = 0
 
         for eq in equipos:
+
+            # Los equipos BACKUP no generan alertas operativas.
+            if eq.estado == EstadoEquipo.BACKUP:
+                continue
+
             for t in eq.toners.all():
                 if t.requiere_cambio:
                     alertas_toner += 1
+
                     if t.nivel == 'CRITICO':
                         alertas_criticas += 1
+
             delta = eq.ciclos_ultimo_mes
+
             if delta is not None and delta > eq.cuota_mensual:
                 equipos_cuota += 1
 
         data = {
+            # Incluye también los equipos BACKUP.
             'total_equipos': equipos.count(),
-            'equipos_activos': equipos.filter(estado=EstadoEquipo.ACTIVO).count(),
+
+            'equipos_activos': equipos.filter(
+                estado=EstadoEquipo.ACTIVO
+            ).count(),
+
             'alertas_toner': alertas_toner,
             'alertas_criticas': alertas_criticas,
             'equipos_con_cuota_excedida': equipos_cuota,
         }
+
         return Response(ResumenEquipoSerializer(data).data)
 
     @extend_schema(
@@ -334,6 +519,14 @@ class EquipoViewSet(viewsets.ModelViewSet):
         independientes por color. También actualiza los niveles de tóner.
         """
         equipo = self.get_object()
+        # Los equipos BACKUP no pueden registrar lecturas operativas.
+        if equipo.estado == EstadoEquipo.BACKUP:
+            return Response(
+                {
+                    'detail': 'No se pueden registrar lecturas para equipos BACKUP sin asignación.'
+                },
+                status=status.HTTP_400_BAD_REQUEST
+            )
 
         serializer = LecturaConToneresSerializer(
             data=request.data,
@@ -390,7 +583,7 @@ class EquipoViewSet(viewsets.ModelViewSet):
         toners_alerta = (
             Toner.objects
             .select_related('equipo')
-            .all()
+            .exclude(equipo__estado=EstadoEquipo.BACKUP)
         )
         resultado = [
             {

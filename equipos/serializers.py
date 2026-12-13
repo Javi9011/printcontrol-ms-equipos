@@ -1,5 +1,5 @@
 from rest_framework import serializers
-from .models import Equipo, Toner, LecturaContador, CambioToner, TonerCanal, TipoEquipo
+from .models import (Equipo, Toner, LecturaContador, CambioToner, TonerCanal, TipoEquipo, EstadoEquipo)
 
 
 class TonerSerializer(serializers.ModelSerializer):
@@ -249,8 +249,40 @@ class EquipoWriteSerializer(serializers.ModelSerializer):
         if self.instance:
             qs = qs.exclude(pk=self.instance.pk)
         if qs.exists():
-            raise serializers.ValidationError('Ya existe un equipo con este número de serie.')
+            raise serializers.ValidationError(
+                'Ya existe un equipo con este número de serie.'
+            )
         return value
+
+    def validate(self, data):
+        estado = data.get(
+            'estado',
+            self.instance.estado if self.instance else EstadoEquipo.ACTIVO
+        )
+
+        cliente_id = data.get(
+            'cliente_id',
+            self.instance.cliente_id if self.instance else None
+        )
+
+        contrato_id = data.get(
+            'contrato_id',
+            self.instance.contrato_id if self.instance else None
+        )
+
+        if estado == EstadoEquipo.BACKUP:
+            if cliente_id is not None or contrato_id is not None:
+                raise serializers.ValidationError({
+                    'estado': 'Un equipo BACKUP no puede tener cliente ni contrato asignado.'
+                })
+
+        elif estado == EstadoEquipo.ACTIVO:
+            if not cliente_id or not contrato_id:
+                raise serializers.ValidationError({
+                    'detail': 'Un equipo ACTIVO requiere cliente y contrato.'
+                })
+
+        return data
 
 
 class ActualizarTonerSerializer(serializers.Serializer):
@@ -297,48 +329,6 @@ class LecturaConToneresSerializer(serializers.Serializer):
         default=list
     )
 
-    def validate(self, data):
-        equipo = self.context.get('equipo')
-
-        if not equipo:
-            return data
-
-        # Validar contadores según el tipo de impresora
-        if equipo.tipo == TipoEquipo.COLOR:
-            for campo, etiqueta in [
-                ('contador_k', 'negro (K)'),
-                ('contador_color', 'color')
-            ]:
-                if data.get(campo) is None:
-                    raise serializers.ValidationError({
-                        campo: f'Debes ingresar el contador de {etiqueta}.'
-                    })
-        else:
-            # Las monocromáticas solamente utilizan el contador general
-            data['contador_k'] = None
-            data['contador_color'] = None
-
-        # Buscar la lectura anterior
-        anterior = equipo.lecturas.order_by('-fecha').first()
-
-        if anterior:
-            for campo in ['contador', 'contador_k', 'contador_color']:
-                actual = data.get(campo)
-                previo = getattr(anterior, campo)
-
-                if (
-                    actual is not None
-                    and previo is not None
-                    and actual < previo
-                ):
-                    raise serializers.ValidationError({
-                        campo: (
-                            f'No puede ser menor al valor anterior '
-                            f'({previo:,}).'
-                        )
-                    })
-
-        return data
 
 class ResumenEquipoSerializer(serializers.Serializer):
     """Resumen agregado para el dashboard."""
